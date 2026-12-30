@@ -7,6 +7,7 @@ pub fn main_command() -> Command {
         .subcommand(clients_command())
         .subcommand(send_command())
         .subcommand(puppyfier_command())
+        .subcommand(daemon_command())
 }
 
 pub fn config_command() -> Command {
@@ -51,4 +52,8 @@ pub fn puppyfier_command() -> Command {
                 .arg(Arg::new("alias").required(true)),
         )
         .subcommand(Command::new("view").arg(Arg::new("alias").required(true)))
+}
+
+pub fn daemon_command() -> Command {
+    Command::new("daemon")
 }

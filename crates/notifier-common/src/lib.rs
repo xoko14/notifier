@@ -75,3 +75,8 @@ impl Default for PuppyModeConfig {
         }
     }
 }
+
+#[derive(Serialize, Deserialize)]
+pub enum HandlerWebSocketAction {
+    ClientConnected(String),
+}

@@ -8,8 +8,15 @@ use std::{
 use clap::ArgMatches;
 use color_eyre::Result;
 use directories::ProjectDirs;
+use futures_util::StreamExt;
 use kdl::{KdlDocument, KdlEntry, KdlNode};
-use notifier_common::{PuppyInsertionMode, PuppyModeConfig};
+use notifier_common::{HandlerWebSocketAction, PuppyInsertionMode, PuppyModeConfig};
+use reqwest::header::{HeaderValue, USER_AGENT};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+use winrt_toast_reborn::{Toast, ToastManager, register};
 
 use crate::client::NotifierClient;
 
@@ -28,6 +35,7 @@ fn main() {
         Some(("clients", matches)) => clients(matches),
         Some(("send", matches)) => send(matches),
         Some(("puppyfier", matches)) => puppyfier(matches),
+        Some(("daemon", _matches)) => daemon(),
         _ => unreachable!(),
     };
 }
@@ -342,5 +350,53 @@ fn config_map_puppy_mode_request(puppy_config: &KdlDocument) -> PuppyModeConfig 
             probability: percentage,
             puppy_words: words,
         }),
+    }
+}
+
+const ID: &str = "test";
+const BASE_URL: &str = "ws://localhost:3000";
+const APP_ID: &str = "com.shoudev.cicin.evil.notifier.handler";
+
+fn daemon() {
+    register(APP_ID, "Notifier Handler", None).unwrap();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .name("notifier_handler_client_daemon")
+        .build()
+        .unwrap()
+        .block_on(async {
+            daemon_async().await;
+        });
+}
+
+async fn daemon_async() {
+    let toast_manager = ToastManager::new(APP_ID);
+
+    let mut request = format!("{}/handlers/ws", BASE_URL)
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert(USER_AGENT, HeaderValue::from_static(ID));
+    let (ws_stream, _) = connect_async(request).await.unwrap();
+
+    let (mut _sender, mut receiver) = ws_stream.split();
+
+    while let Some(Ok(msg)) = receiver.next().await {
+        let bytes = match msg {
+            Message::Binary(bytes) => bytes,
+            _ => continue,
+        };
+
+        let message: HandlerWebSocketAction =
+            rmp_serde::from_slice(bytes.iter().as_slice()).unwrap();
+
+        match message {
+            HandlerWebSocketAction::ClientConnected(id) => {
+                let mut toast = Toast::new();
+                toast.text1("New connection").text2(id);
+                toast_manager.show(&toast).unwrap();
+            }
+        }
     }
 }

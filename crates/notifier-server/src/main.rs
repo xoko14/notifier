@@ -16,7 +16,7 @@ use axum_extra::{
     headers::{self, Header},
 };
 use color_eyre::eyre::Result;
-use notifier_common::{PuppyModeConfig, WebSocketAction};
+use notifier_common::{HandlerWebSocketAction, PuppyModeConfig, WebSocketAction};
 use serde::Deserialize;
 use tokio::{
     net::TcpListener,
@@ -29,11 +29,23 @@ use tracing::{Level, info};
 
 type NotifierMessage = notifier_common::Message;
 type Db = Arc<Mutex<HashMap<String, ClientState>>>;
+type HandlerDb = Arc<Mutex<HashMap<String, HandlerClientState>>>;
+
+#[derive(Clone)]
+struct ApiState {
+    client_db: Db,
+    handler_db: HandlerDb,
+}
 
 #[derive(Clone)]
 struct ClientState {
     sender: UnboundedSender<WebSocketAction>,
     puppy_mode_config: PuppyModeConfig,
+}
+
+#[derive(Clone)]
+struct HandlerClientState {
+    sender: UnboundedSender<HandlerWebSocketAction>,
 }
 
 #[tokio::main]
@@ -42,16 +54,22 @@ async fn main() -> Result<()> {
         .with_max_level(Level::DEBUG)
         .init();
 
-    let db = Arc::new(Mutex::new(HashMap::new()));
+    let client_db = Arc::new(Mutex::new(HashMap::new()));
+    let handler_db = Arc::new(Mutex::new(HashMap::new()));
+    let state = ApiState {
+        client_db,
+        handler_db,
+    };
 
     let app = Router::new()
         .route("/ws", any(ws_handler))
+        .route("/handlers/ws", any(handler_ws_handler))
         .route("/send", post(send_msg))
         .route("/clients", get(get_clients))
         .route("/clients/refresh", post(test_all_clients))
         .route("/clients/{id}/puppyfier", get(get_puppy_config))
         .route("/clients/{id}/puppyfier", post(set_puppy_config))
-        .with_state(db);
+        .with_state(state);
 
     let listener = TcpListener::bind("0.0.0.0:3000").await?;
 
@@ -69,7 +87,7 @@ async fn ws_handler(
     user_agent: Option<TypedHeader<headers::UserAgent>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     real_ip: Option<TypedHeader<XRealIp>>,
-    State(db): State<Db>,
+    State(state): State<ApiState>,
 ) -> impl IntoResponse {
     let user_agent = match user_agent {
         Some(ua) => ua.to_string(),
@@ -85,7 +103,7 @@ async fn ws_handler(
     info!("\"{}\" connected", id);
 
     let (sender, reciever) = unbounded_channel::<WebSocketAction>();
-    let state = ClientState {
+    let client_state = ClientState {
         sender,
         puppy_mode_config: PuppyModeConfig {
             enabled: false,
@@ -93,10 +111,31 @@ async fn ws_handler(
         },
     };
 
-    db.lock().await.insert(id.clone(), state);
+    state
+        .client_db
+        .lock()
+        .await
+        .insert(id.clone(), client_state);
+
+    notify_all_handlers(state.handler_db, &id).await;
 
     ws.on_failed_upgrade(|error| tracing::error!("Error upgrading ws: {}", error))
-        .on_upgrade(move |socket| handle_socket(id, socket, reciever, db))
+        .on_upgrade(move |socket| handle_socket(id, socket, reciever, state.client_db))
+}
+
+async fn notify_all_handlers(handler_db: HandlerDb, id: &str) {
+    let mut unresponsive_handlers = vec![];
+    for (handler_id, handler) in handler_db.lock().await.iter() {
+        let res = handler
+            .sender
+            .send(HandlerWebSocketAction::ClientConnected(id.to_owned()));
+        if res.is_err() {
+            unresponsive_handlers.push(handler_id.to_owned());
+        }
+    }
+    for handler_id in unresponsive_handlers {
+        handler_db.lock().await.remove(&handler_id);
+    }
 }
 
 async fn handle_socket(
@@ -124,6 +163,64 @@ async fn handle_socket(
     db.lock().await.remove(&id);
 }
 
+async fn handler_ws_handler(
+    ws: WebSocketUpgrade,
+    user_agent: Option<TypedHeader<headers::UserAgent>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    real_ip: Option<TypedHeader<XRealIp>>,
+    State(state): State<ApiState>,
+) -> impl IntoResponse {
+    let user_agent = match user_agent {
+        Some(ua) => ua.to_string(),
+        None => "unknown".to_owned(),
+    };
+
+    let address = real_ip.map_or(addr.to_string(), |ip| {
+        format!("{}:{}", ip.0.0, addr.to_string())
+    });
+
+    let id = format!("handler:{}:{}", address, user_agent);
+
+    info!("\"{}\" connected", id);
+
+    let (sender, reciever) = unbounded_channel::<HandlerWebSocketAction>();
+    let client_state = HandlerClientState { sender };
+
+    state
+        .handler_db
+        .lock()
+        .await
+        .insert(id.clone(), client_state);
+
+    ws.on_failed_upgrade(|error| tracing::error!("Error upgrading ws: {}", error))
+        .on_upgrade(move |socket| handle_handler_socket(id, socket, reciever, state.handler_db))
+}
+
+async fn handle_handler_socket(
+    id: String,
+    mut socket: WebSocket,
+    mut reciever: UnboundedReceiver<HandlerWebSocketAction>,
+    db: HandlerDb,
+) {
+    loop {
+        let msg = match reciever.recv().await {
+            Some(msg) => msg,
+            None => break,
+        };
+
+        let bytes = rmp_serde::to_vec(&msg).unwrap();
+
+        let res = socket
+            .send(Message::Binary(Bytes::copy_from_slice(bytes.as_slice())))
+            .await;
+
+        if let Err(_) = res {
+            break;
+        }
+    }
+    db.lock().await.remove(&id);
+}
+
 #[derive(Deserialize)]
 struct SendRequest {
     target: String,
@@ -131,8 +228,11 @@ struct SendRequest {
     message: String,
 }
 
-async fn send_msg(State(db): State<Db>, Json(request): Json<SendRequest>) -> impl IntoResponse {
-    let mut db = db.lock().await;
+async fn send_msg(
+    State(state): State<ApiState>,
+    Json(request): Json<SendRequest>,
+) -> impl IntoResponse {
+    let mut db = state.client_db.lock().await;
     let state = match db.get(&request.target) {
         Some(state) => state,
         None => return StatusCode::NOT_FOUND.into_response(),
@@ -154,14 +254,14 @@ async fn send_msg(State(db): State<Db>, Json(request): Json<SendRequest>) -> imp
     StatusCode::OK.into_response()
 }
 
-async fn get_clients(State(db): State<Db>) -> impl IntoResponse {
-    let db = db.lock().await;
+async fn get_clients(State(state): State<ApiState>) -> impl IntoResponse {
+    let db = state.client_db.lock().await;
     let clients: Vec<String> = db.keys().into_iter().map(|k| k.to_owned()).collect();
     Json(clients)
 }
 
-async fn test_all_clients(State(db): State<Db>) -> impl IntoResponse {
-    let mut db = db.lock().await;
+async fn test_all_clients(State(state): State<ApiState>) -> impl IntoResponse {
+    let mut db = state.client_db.lock().await;
     for (key, state) in db
         .iter_mut()
         .map(|(k, v)| (k.clone(), v.clone()))
@@ -173,8 +273,11 @@ async fn test_all_clients(State(db): State<Db>) -> impl IntoResponse {
     }
 }
 
-async fn get_puppy_config(Path(id): Path<String>, State(db): State<Db>) -> impl IntoResponse {
-    let db = db.lock().await;
+async fn get_puppy_config(
+    Path(id): Path<String>,
+    State(state): State<ApiState>,
+) -> impl IntoResponse {
+    let db = state.client_db.lock().await;
     let state = match db.get(&id) {
         Some(state) => state,
         None => return StatusCode::NOT_FOUND.into_response(),
@@ -185,10 +288,10 @@ async fn get_puppy_config(Path(id): Path<String>, State(db): State<Db>) -> impl 
 
 async fn set_puppy_config(
     Path(id): Path<String>,
-    State(db): State<Db>,
+    State(state): State<ApiState>,
     Json(request): Json<PuppyModeConfig>,
 ) -> impl IntoResponse {
-    let mut db = db.lock().await;
+    let mut db = state.client_db.lock().await;
     let mut state = match db.get(&id) {
         Some(state) => state.to_owned(),
         None => return StatusCode::NOT_FOUND.into_response(),
